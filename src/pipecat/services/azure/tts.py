@@ -332,6 +332,7 @@ class AzureTTSService(WordTTSService):
         self._context_id = None
         self._word_timestamps_started = False
         self._synthesis_lock = asyncio.Lock()
+        self._cumulative_audio_offset: float = 0.0  # Cumulative audio duration in seconds
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -478,15 +479,18 @@ class AzureTTSService(WordTTSService):
         # evt.audio_offset contains timing in ticks (100-nanosecond units)
         # Convert ticks to seconds: divide by 10,000,000
         word = evt.text
-        timestamp_seconds = evt.audio_offset / 10_000_000.0
+        sentence_relative_seconds = evt.audio_offset / 10_000_000.0
+
+        # Add cumulative offset to get absolute timestamp across sentences
+        absolute_seconds = self._cumulative_audio_offset + sentence_relative_seconds
 
         # Queue the word timestamp for processing
         # Use put_nowait since this is a synchronous callback
         if self._context_id and word:
-            logger.debug(f"{self}: Word boundary - '{word}' at {timestamp_seconds:.2f}s")
+            logger.debug(f"{self}: Word boundary - '{word}' at {absolute_seconds:.2f}s")
             try:
                 # Convert to nanoseconds and put directly in queue (sync operation)
-                timestamp_ns = seconds_to_nanoseconds(timestamp_seconds)
+                timestamp_ns = seconds_to_nanoseconds(absolute_seconds)
                 self._words_queue.put_nowait((word, timestamp_ns))
             except Exception as e:
                 logger.error(f"{self} error adding word timestamp: {e}")
@@ -506,14 +510,17 @@ class AzureTTSService(WordTTSService):
         Args:
             evt: Completion event from Azure Speech SDK.
         """
+        # Update cumulative audio offset for next sentence
+        if evt.result and evt.result.audio_duration:
+            self._cumulative_audio_offset += evt.result.audio_duration.total_seconds()
+
         self._audio_queue.put_nowait(None)  # Signal completion
         # Add completion markers to word timestamp queue
         # Use put_nowait since this is a synchronous callback
         if self._context_id:
             try:
-                # Add markers synchronously - TTSStoppedFrame and Reset
+                # Add TTSStoppedFrame marker but NOT Reset - we maintain cumulative PTS
                 self._words_queue.put_nowait(("TTSStoppedFrame", 0))
-                self._words_queue.put_nowait(("Reset", 0))
             except Exception as e:
                 logger.error(f"{self} error finalizing word timestamps: {e}")
 
@@ -529,6 +536,8 @@ class AzureTTSService(WordTTSService):
     async def flush_audio(self):
         """Flush any pending audio data."""
         logger.trace(f"{self}: flushing audio")
+        # Reset cumulative audio offset at end of LLM response
+        self._cumulative_audio_offset = 0.0
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         """Handle interruption by stopping current synthesis.
@@ -539,6 +548,8 @@ class AzureTTSService(WordTTSService):
         """
         await super()._handle_interruption(frame, direction)
         await self.stop_all_metrics()
+        # Reset cumulative audio offset on interruption
+        self._cumulative_audio_offset = 0.0
         # Clear the audio queue
         while not self._audio_queue.empty():
             try:
