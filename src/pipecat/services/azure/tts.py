@@ -331,6 +331,7 @@ class AzureTTSService(WordTTSService):
         self._audio_queue = asyncio.Queue()
         self._context_id = None
         self._word_timestamps_started = False
+        self._synthesis_lock = asyncio.Lock()
 
     def can_generate_metrics(self) -> bool:
         """Check if this service can generate processing metrics.
@@ -559,63 +560,65 @@ class AzureTTSService(WordTTSService):
         """
         logger.debug(f"{self}: Generating TTS [{text}]")
 
-        # Clear the audio queue in case there's still audio in it, causing the next audio response
-        # to be cut off by the 'None' element returned at the end of the previous audio synthesis.
-        # Empty the audio queue before processing the new text
-        while not self._audio_queue.empty():
-            self._audio_queue.get_nowait()
-            self._audio_queue.task_done()
-
-        try:
-            if self._speech_synthesizer is None:
-                error_msg = "Speech synthesizer not initialized."
-                logger.error(error_msg)
-                yield ErrorFrame(error_msg)
-                return
+        # Ensure sequential sentence processing to prevent word boundary interleaving
+        async with self._synthesis_lock:
+            # Clear the audio queue in case there's still audio in it, causing the next audio response
+            # to be cut off by the 'None' element returned at the end of the previous audio synthesis.
+            # Empty the audio queue before processing the new text
+            while not self._audio_queue.empty():
+                self._audio_queue.get_nowait()
+                self._audio_queue.task_done()
 
             try:
-                await self.start_ttfb_metrics()
-                yield TTSStartedFrame()
+                if self._speech_synthesizer is None:
+                    error_msg = "Speech synthesizer not initialized."
+                    logger.error(error_msg)
+                    yield ErrorFrame(error_msg)
+                    return
 
-                # Mark that we're starting a new synthesis
-                self._context_id = str(id(text))
-                self._word_timestamps_started = False
+                try:
+                    await self.start_ttfb_metrics()
+                    yield TTSStartedFrame()
 
-                ssml = self._construct_ssml(text)
-                self._speech_synthesizer.speak_ssml_async(ssml)
-                await self.start_tts_usage_metrics(text)
+                    # Mark that we're starting a new synthesis
+                    self._context_id = str(id(text))
+                    self._word_timestamps_started = False
 
-                # Stream audio chunks as they arrive
-                while True:
-                    chunk = await self._audio_queue.get()
-                    if chunk is None:  # End of stream
-                        break
+                    ssml = self._construct_ssml(text)
+                    self._speech_synthesizer.speak_ssml_async(ssml)
+                    await self.start_tts_usage_metrics(text)
 
-                    await self.stop_ttfb_metrics()
-                    # Start word timestamps only once when we receive first audio
-                    if not self._word_timestamps_started:
-                        self.start_word_timestamps()
-                        self._word_timestamps_started = True
+                    # Stream audio chunks as they arrive
+                    while True:
+                        chunk = await self._audio_queue.get()
+                        if chunk is None:  # End of stream
+                            break
 
-                    frame = TTSAudioRawFrame(
-                        audio=chunk,
-                        sample_rate=self.sample_rate,
-                        num_channels=1,
-                    )
-                    yield frame
+                        await self.stop_ttfb_metrics()
+                        # Start word timestamps only once when we receive first audio
+                        if not self._word_timestamps_started:
+                            self.start_word_timestamps()
+                            self._word_timestamps_started = True
 
-                # Clear context ID when done
-                self._context_id = None
-                yield TTSStoppedFrame()
+                        frame = TTSAudioRawFrame(
+                            audio=chunk,
+                            sample_rate=self.sample_rate,
+                            num_channels=1,
+                        )
+                        yield frame
+
+                    # Clear context ID when done
+                    self._context_id = None
+                    yield TTSStoppedFrame()
+
+                except Exception as e:
+                    logger.error(f"{self} error during synthesis: {e}")
+                    yield TTSStoppedFrame()
+                    # Could add reconnection logic here if needed
+                    return
 
             except Exception as e:
-                logger.error(f"{self} error during synthesis: {e}")
-                yield TTSStoppedFrame()
-                # Could add reconnection logic here if needed
-                return
-
-        except Exception as e:
-            logger.error(f"{self} exception: {e}")
+                logger.error(f"{self} exception: {e}")
 
 
 class AzureHttpTTSService(AzureBaseTTSService):
